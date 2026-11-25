@@ -1,15 +1,5 @@
-- ros_topic_name: "/tof/center/scan"
-  gz_topic_name: "/tof/center/scan"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "gz.msgs.LaserScan"
-  direction: GZ_TO_ROS
-- ros_topic_name: "/tof/left/scan"
-  gz_topic_name: "/tof/left/scan"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "gz.msgs.LaserScan"
-  direction: GZ_TO_ROS
-- ros_topic_name: "/tof/right/scan"
-  gz_topic_name: "/tof/right/scan"
-  ros_type_name: "sensor_msgs/msg/LaserScan"
-  gz_type_name: "gz.msgs.LaserScan"
-  direction: GZ_TO_ROS
+cd ~/Documents/colmibot_ws/src
+ros2 pkg create colmibot_inspect --build-type ament_python \
+  --dependencies rclpy sensor_msgs geometry_msgs std_msgs nav_msgs
+cd ..
+find src/colmibot_inspect -type f
