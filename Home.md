@@ -38,6 +38,7 @@ class BrakeTest(Node):
         self.declare_parameter('settle_time', 1.0)         # s quieto antes de avanzar
         self.declare_parameter('stopped_speed', 0.005)     # m/s: por debajo = quieto
         self.declare_parameter('stopped_time', 0.5)        # s quieto para dar por terminado
+        self.declare_parameter('max_reverse', 2.0)         # m: limite de seguridad al retroceder
         self.declare_parameter(
             'csv_path', os.path.expanduser('~/colmibot_logs/frenado.csv'))
 
@@ -48,6 +49,7 @@ class BrakeTest(Node):
         self.settle_time = p('settle_time')
         self.stopped_speed = p('stopped_speed')
         self.stopped_time = p('stopped_time')
+        self.max_reverse = p('max_reverse')
         self.csv_path = p('csv_path')
 
         # Ultimos datos recibidos
@@ -64,6 +66,8 @@ class BrakeTest(Node):
         self.t_quieto = None
         self.rangos_finales = []
         self.resultados = []
+        self.pos_inicio_reversa = None
+        self.t_aviso = 0.0
 
         self.create_subscription(Range, '/tof/center/range', self.cb_range, 10)
         self.create_subscription(Bool, '/safety/obstacle', self.cb_obst, 10)
@@ -76,6 +80,7 @@ class BrakeTest(Node):
         self.csv.writerow([
             'corrida', 'v_orden', 'v_real_disparo', 'rango_disparo',
             'rango_final', 'avance_tras_disparo', 'tiempo_frenado'])
+        self.archivo.flush()
 
         self.create_timer(0.05, self.ciclo)   # 20 Hz (tiempo simulado)
         self.get_logger().info(
@@ -101,8 +106,17 @@ class BrakeTest(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def cambiar(self, estado):
+        self.get_logger().info(f'Estado: {self.estado} -> {estado} (ToF central {self.rango:.3f} m)')
         self.estado = estado
         self.t_estado = self.ahora()
+        if estado == 'RETROCEDER':
+            self.pos_inicio_reversa = self.pos
+
+    def abortar(self, motivo):
+        self.mandar(0.0)
+        self.get_logger().error(f'EXPERIMENTO DETENIDO: {motivo}')
+        self.estado = 'FIN'
+        raise SystemExit
 
     def mandar(self, v):
         cmd = Twist()
@@ -111,13 +125,28 @@ class BrakeTest(Node):
 
     # ---------- maquina de estados ----------
     def ciclo(self):
-        if self.rango is None or self.pos is None:
-            return                                  # aun no hay datos
         t = self.ahora()
+        if self.rango is None or self.pos is None:
+            if t - self.t_aviso > 3.0:              # avisar que falta, cada 3 s
+                faltan = [n for n, v in (('/tof/center/range', self.rango),
+                                         ('/odom', self.pos)) if v is None]
+                self.get_logger().warn(f'Esperando datos de: {faltan}')
+                self.t_aviso = t
+            return
         if self.t_estado is None:
             self.t_estado = t
+            self.get_logger().info(f'Datos recibidos. ToF central: {self.rango:.3f} m')
+            if self.rango < self.start_distance:
+                self.pos_inicio_reversa = self.pos
 
         if self.estado == 'RETROCEDER':
+            if self.pos_inicio_reversa is None:
+                self.pos_inicio_reversa = self.pos
+            recorrido = math.dist(self.pos_inicio_reversa, self.pos)
+            if recorrido > self.max_reverse:
+                self.abortar(
+                    f'retrocedio {recorrido:.2f} m sin llegar a {self.start_distance} m '
+                    f'(ToF central = {self.rango}). Revisa que el robot mire a las cajas.')
             if math.isfinite(self.rango) and self.rango >= self.start_distance:
                 self.mandar(0.0)
                 self.cambiar('ESPERAR')
@@ -128,6 +157,9 @@ class BrakeTest(Node):
             self.mandar(0.0)
             # Solo arrancar si el freno no esta activo (p. ej. al inicio,
             # mientras safety_stop aun no recibe datos de los ToF)
+            if self.obstaculo and t - self.t_aviso > 3.0:
+                self.get_logger().warn('Esperando a que el freno se libere (/safety/obstacle = true)')
+                self.t_aviso = t
             if t - self.t_estado >= self.settle_time and not self.obstaculo:
                 v = self.plan[self.corrida]
                 self.get_logger().info(
