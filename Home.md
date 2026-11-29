@@ -1,139 +1,202 @@
-"""Freno de seguridad por obstaculo (H3).
+"""Experimento de distancia de frenado (H3).
 
-Se coloca ENTRE la fuente de velocidad y los motores:
+Repite automaticamente, para cada velocidad de la lista:
+  1. RETROCEDER hasta que el ToF central marque `start_distance` (m).
+  2. ESPERAR quieto `settle_time` s.
+  3. AVANZAR a velocidad constante v. La orden se sigue mandando aun
+     despues de que el freno se activa (como lo haria la ruta), asi el
+     paro se debe SOLO a safety_stop.
+  4. Al activarse /safety/obstacle se guarda el "disparo": distancia del
+     ToF, posicion de /odom y velocidad real.
+  5. Cuando el robot queda quieto se guarda el "paro": posicion de /odom
+     y distancia final del ToF (mediana de varias lecturas).
+  6. Escribe una fila en el CSV y pasa a la siguiente corrida.
 
-    /cmd_vel_mux  -->  safety_stop  -->  /cmd_vel  -->  Gazebo (DiffDrive) / ESP32
-                          ^
-    /tof/{center,left,right}/range (sensor_msgs/Range)
-
-Reglas (se evaluan 20 veces por segundo, con el reloj de la simulacion):
-  1. Si algun ToF marca menos que el umbral, o -inf (REP 117: demasiado
-     cerca), o lleva mas de `range_timeout` s sin publicar -> BLOQUEADO.
-  2. BLOQUEADO solo anula el avance (linear.x > 0). Girar y retroceder
-     siguen permitidos para que el robot pueda salir.
-  3. Histeresis: frena a `stop_distance` y solo vuelve a dejar avanzar
-     cuando TODOS los ToF marcan mas de `resume_distance`. Evita que el
-     robot "tartamudee" (frena/avanza/frena) justo en el umbral.
-  4. Si la fuente de velocidad deja de publicar por mas de `cmd_timeout`
-     s, se manda velocidad cero: el DiffDrive de Gazebo no tiene timeout y
-     seguiria con la ultima orden para siempre.
-
-Publica siempre en /cmd_vel (aunque sea cero) y el estado en
-/safety/obstacle (std_msgs/Bool).
+Publica en /cmd_vel_mux (la entrada de safety_stop): NO correr el teclado
+al mismo tiempo. Todo se mide con el reloj de la simulacion.
 """
+import csv
 import math
+import os
+import statistics
 
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from sensor_msgs.msg import Range
 from std_msgs.msg import Bool
 
 
-def sensor_bloquea(rango, edad, umbral, range_timeout):
-    """Devuelve el motivo por el que un sensor bloquea, o None si esta libre."""
-    if rango is None or edad > range_timeout:
-        return 'sin datos'
-    if math.isnan(rango):
-        return 'lectura invalida'
-    if rango == -math.inf:
-        return 'demasiado cerca (-inf)'
-    if rango < umbral:              # +inf nunca es < umbral: libre
-        return f'{rango:.3f} m'
-    return None
-
-
-class SafetyStop(Node):
+class BrakeTest(Node):
     def __init__(self):
-        super().__init__('safety_stop')
-        self.declare_parameter('sensors', ['center', 'left', 'right'])
-        self.declare_parameter('stop_distance', 0.28)    # m: frena por debajo
-        self.declare_parameter('resume_distance', 0.33)  # m: libera por encima
-        self.declare_parameter('range_timeout', 0.3)     # s sin datos de un ToF
-        self.declare_parameter('cmd_timeout', 0.5)       # s sin ordenes -> cero
-        self.declare_parameter('rate', 20.0)             # Hz del ciclo
+        super().__init__('brake_test')
+        self.declare_parameter('speeds', [0.1, 0.2, 0.3, 0.4, 0.5])  # m/s
+        self.declare_parameter('runs', 3)                  # corridas por velocidad
+        self.declare_parameter('start_distance', 1.2)      # m del ToF central al iniciar
+        self.declare_parameter('reverse_speed', 0.2)       # m/s al regresar
+        self.declare_parameter('settle_time', 1.0)         # s quieto antes de avanzar
+        self.declare_parameter('stopped_speed', 0.005)     # m/s: por debajo = quieto
+        self.declare_parameter('stopped_time', 0.5)        # s quieto para dar por terminado
+        self.declare_parameter(
+            'csv_path', os.path.expanduser('~/colmibot_logs/frenado.csv'))
 
         p = lambda n: self.get_parameter(n).value
-        self.stop_distance = p('stop_distance')
-        self.resume_distance = p('resume_distance')
-        self.range_timeout = p('range_timeout')
-        self.cmd_timeout = p('cmd_timeout')
-        sensores = p('sensors')
+        self.plan = [v for v in p('speeds') for _ in range(p('runs'))]
+        self.start_distance = p('start_distance')
+        self.reverse_speed = p('reverse_speed')
+        self.settle_time = p('settle_time')
+        self.stopped_speed = p('stopped_speed')
+        self.stopped_time = p('stopped_time')
+        self.csv_path = p('csv_path')
 
-        # Ultima lectura de cada ToF: nombre -> (rango, tiempo en que llego)
-        self.lecturas = {n: (None, None) for n in sensores}
-        self.ultimo_cmd = Twist()
-        self.t_ultimo_cmd = None
-        self.bloqueado = False
+        # Ultimos datos recibidos
+        self.rango = None
+        self.obstaculo = False
+        self.pos = None          # (x, y) de /odom
+        self.vel = 0.0           # velocidad lineal real de /odom
 
-        for n in sensores:
-            self.create_subscription(
-                Range, f'/tof/{n}/range',
-                lambda msg, n=n: self.range_callback(msg, n), 10)
-        self.create_subscription(Twist, '/cmd_vel_mux', self.cmd_callback, 10)
+        # Estado del experimento
+        self.corrida = 0
+        self.estado = 'RETROCEDER'
+        self.t_estado = None
+        self.disparo = None      # datos al activarse el freno
+        self.t_quieto = None
+        self.rangos_finales = []
+        self.resultados = []
 
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
-        self.obst_pub = self.create_publisher(Bool, '/safety/obstacle', 10)
+        self.create_subscription(Range, '/tof/center/range', self.cb_range, 10)
+        self.create_subscription(Bool, '/safety/obstacle', self.cb_obst, 10)
+        self.create_subscription(Odometry, '/odom', self.cb_odom, 10)
+        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel_mux', 10)
 
-        self.create_timer(1.0 / p('rate'), self.ciclo)
+        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
+        self.archivo = open(self.csv_path, 'w', newline='')
+        self.csv = csv.writer(self.archivo)
+        self.csv.writerow([
+            'corrida', 'v_orden', 'v_real_disparo', 'rango_disparo',
+            'rango_final', 'avance_tras_disparo', 'tiempo_frenado'])
+
+        self.create_timer(0.05, self.ciclo)   # 20 Hz (tiempo simulado)
         self.get_logger().info(
-            f'safety_stop activo: frena < {self.stop_distance} m, '
-            f'libera > {self.resume_distance} m, sensores {sensores}')
+            f'Experimento: {len(self.plan)} corridas, velocidades {p("speeds")}, '
+            f'CSV en {self.csv_path}')
 
+    # ---------- callbacks ----------
+    def cb_range(self, msg):
+        self.rango = msg.range
+        if self.estado == 'FRENANDO':
+            self.rangos_finales.append(msg.range)
+
+    def cb_obst(self, msg):
+        self.obstaculo = msg.data
+
+    def cb_odom(self, msg):
+        p = msg.pose.pose.position
+        self.pos = (p.x, p.y)
+        self.vel = msg.twist.twist.linear.x
+
+    # ---------- utilidades ----------
     def ahora(self):
-        return self.get_clock().now().nanoseconds * 1e-9   # segundos (sim)
+        return self.get_clock().now().nanoseconds * 1e-9
 
-    def range_callback(self, msg, nombre):
-        self.lecturas[nombre] = (msg.range, self.ahora())
+    def cambiar(self, estado):
+        self.estado = estado
+        self.t_estado = self.ahora()
 
-    def cmd_callback(self, msg):
-        self.ultimo_cmd = msg
-        self.t_ultimo_cmd = self.ahora()
-
-    def ciclo(self):
-        t = self.ahora()
-
-        # 1. Evaluar los sensores (umbral segun el estado: histeresis)
-        umbral = self.resume_distance if self.bloqueado else self.stop_distance
-        motivos = {}
-        for nombre, (rango, t_rango) in self.lecturas.items():
-            edad = math.inf if t_rango is None else t - t_rango
-            motivo = sensor_bloquea(rango, edad, umbral, self.range_timeout)
-            if motivo:
-                motivos[nombre] = motivo
-        bloqueado = bool(motivos)
-
-        if bloqueado != self.bloqueado:      # avisar solo cuando cambia
-            if bloqueado:
-                self.get_logger().warn(f'OBSTACULO -> avance bloqueado: {motivos}')
-            else:
-                self.get_logger().info('Camino libre -> avance permitido')
-            self.bloqueado = bloqueado
-
-        # 2. Construir la orden de salida
+    def mandar(self, v):
         cmd = Twist()
-        orden_vigente = (self.t_ultimo_cmd is not None
-                         and t - self.t_ultimo_cmd <= self.cmd_timeout)
-        if orden_vigente:
-            cmd.linear.x = self.ultimo_cmd.linear.x
-            cmd.angular.z = self.ultimo_cmd.angular.z
-            if self.bloqueado and cmd.linear.x > 0.0:
-                cmd.linear.x = 0.0           # solo se anula el avance
-
+        cmd.linear.x = v
         self.cmd_pub.publish(cmd)
-        self.obst_pub.publish(Bool(data=self.bloqueado))
+
+    # ---------- maquina de estados ----------
+    def ciclo(self):
+        if self.rango is None or self.pos is None:
+            return                                  # aun no hay datos
+        t = self.ahora()
+        if self.t_estado is None:
+            self.t_estado = t
+
+        if self.estado == 'RETROCEDER':
+            if math.isfinite(self.rango) and self.rango >= self.start_distance:
+                self.mandar(0.0)
+                self.cambiar('ESPERAR')
+            else:
+                self.mandar(-self.reverse_speed)
+
+        elif self.estado == 'ESPERAR':
+            self.mandar(0.0)
+            # Solo arrancar si el freno no esta activo (p. ej. al inicio,
+            # mientras safety_stop aun no recibe datos de los ToF)
+            if t - self.t_estado >= self.settle_time and not self.obstaculo:
+                v = self.plan[self.corrida]
+                self.get_logger().info(
+                    f'Corrida {self.corrida + 1}/{len(self.plan)}: avanzar a {v} m/s')
+                self.cambiar('AVANZAR')
+
+        elif self.estado == 'AVANZAR':
+            self.mandar(self.plan[self.corrida])
+            if self.obstaculo:
+                self.disparo = {'t': t, 'pos': self.pos,
+                                'rango': self.rango, 'vel': self.vel}
+                self.rangos_finales = []
+                self.t_quieto = None
+                self.cambiar('FRENANDO')
+
+        elif self.estado == 'FRENANDO':
+            self.mandar(self.plan[self.corrida])    # sigue "insistiendo"
+            if abs(self.vel) < self.stopped_speed:
+                if self.t_quieto is None:
+                    self.t_quieto = t
+                elif t - self.t_quieto >= self.stopped_time:
+                    self.registrar(self.t_quieto)
+            else:
+                self.t_quieto = None
+
+    def registrar(self, t_paro):
+        d = self.disparo
+        avance = math.dist(d['pos'], self.pos)
+        ultimos = self.rangos_finales[-5:] or [self.rango]
+        rango_final = statistics.median(ultimos)
+        fila = [self.corrida + 1, self.plan[self.corrida], round(d['vel'], 4),
+                round(d['rango'], 4), round(rango_final, 4),
+                round(avance, 4), round(t_paro - d['t'], 3)]
+        self.csv.writerow(fila)
+        self.archivo.flush()
+        self.resultados.append(fila)
+        self.get_logger().info(
+            f'  disparo a {d["rango"]:.3f} m | avanzo {avance * 100:.1f} cm '
+            f'despues | quedo a {rango_final:.3f} m | {t_paro - d["t"]:.2f} s')
+
+        self.corrida += 1
+        if self.corrida >= len(self.plan):
+            self.mandar(0.0)
+            self.resumen()
+            self.estado = 'FIN'
+            raise SystemExit
+        self.cambiar('RETROCEDER')
+
+    def resumen(self):
+        self.get_logger().info('===== RESUMEN (promedio por velocidad) =====')
+        for v in sorted(set(self.plan)):
+            filas = [f for f in self.resultados if f[1] == v]
+            avance = statistics.mean(f[5] for f in filas) * 100
+            final = statistics.mean(f[4] for f in filas)
+            self.get_logger().info(
+                f'v = {v} m/s: avance tras disparo {avance:.1f} cm, '
+                f'distancia final {final:.3f} m ({len(filas)} corridas)')
+        self.get_logger().info(f'CSV guardado en {self.csv_path}')
 
 
 def main(args=None):
     rclpy.init(args=args)
-    nodo = SafetyStop()
+    nodo = BrakeTest()
     try:
         rclpy.spin(nodo)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        if rclpy.ok():
-            nodo.cmd_pub.publish(Twist())    # al cerrar, dejar el robot quieto
+        nodo.archivo.close()
         nodo.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
