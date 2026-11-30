@@ -1,4 +1,3 @@
-cat > ~/Documents/colmibot_ws/src/robot_description/worlds/persona_fija.sdf <<'EOF'
 <?xml version="1.0" ?>
 <!-- Persona quieta en el pasillo, sobre la ruta (primera recta).
      No se mueve sola: el operador la quita con ros_gz_sim remove
@@ -33,4 +32,3 @@ cat > ~/Documents/colmibot_ws/src/robot_description/worlds/persona_fija.sdf <<'E
     </link>
   </model>
 </sdf>
-EOF
